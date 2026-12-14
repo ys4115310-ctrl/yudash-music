@@ -1,6 +1,8 @@
 import hashlib
 import json
 import os
+import re
+import urllib.request
 import subprocess
 import threading
 import time
@@ -12,6 +14,55 @@ CACHE_DIR = "/tmp/music_cache"
 MAX_AGE_SEC = 1800  # ניקוי אוטומטי של שירים ישנים אחרי 30 דקות
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.jing.rocks",
+    "https://yewtu.be"
+]
+
+def extract_yt_id(url_str):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url_str or "")
+    return m.group(1) if m else ""
+
+def try_invidious_download(video_id, out_path_base):
+    if not video_id:
+        return None, None, None
+    for inst in INVIDIOUS_INSTANCES:
+        try:
+            req = urllib.request.Request(
+                f"{inst}/api/v1/videos/{video_id}",
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                length_sec = int(data.get("lengthSeconds") or 0)
+                if length_sec > 600:
+                    return None, None, None
+                title = data.get("title") or "Track"
+                streams = [
+                    s for s in (data.get("adaptiveFormats") or [])
+                    if str(s.get("type", "")).startswith("audio/") and s.get("url")
+                ]
+                streams.sort(key=lambda s: 0 if "mp4" in str(s.get("type", "")) else 1)
+                for st in streams[:2]:
+                    ext = "m4a" if "mp4" in str(st.get("type", "")) else "webm"
+                    dest = f"{out_path_base}.{ext}"
+                    sreq = urllib.request.Request(st["url"], headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(sreq, timeout=12) as sresp:
+                        if sresp.status == 200:
+                            raw = sresp.read()
+                            if len(raw) > 12000:
+                                with open(dest, "wb") as wf:
+                                    wf.write(raw)
+                                return dest, os.path.basename(dest), title
+        except Exception:
+            continue
+    return None, None, None
 
 def cleanup_old_files():
     while True:
@@ -98,6 +149,21 @@ class MusicHandler(BaseHTTPRequestHandler):
                     dl_proc = None
 
                 saved_path, saved_fname = find_cached_file()
+
+                # גיבוי דרך Invidious לשירים מלאים אם yt-dlp נחסם בשרת ענן
+                if not saved_path and yt_url:
+                    vid = extract_yt_id(yt_url)
+                    inv_path, inv_fname, inv_title = try_invidious_download(vid, os.path.join(CACHE_DIR, file_id))
+                    if inv_path:
+                        saved_path, saved_fname = inv_path, inv_fname
+                        source = "invidious"
+                        return self._send_json(200, {
+                            "ok": True,
+                            "title": inv_title or query_text or "Track",
+                            "audioUrl": f"{proto}://{host}/file/{saved_fname}",
+                            "fileName": saved_fname,
+                            "source": source
+                        })
 
                 # גיבוי מהיר ל-SoundCloud אם יוטיוב חסם בשרת ענן
                 if not saved_path and query_text:
