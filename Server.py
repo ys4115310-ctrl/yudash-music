@@ -81,12 +81,26 @@ class MusicHandler(BaseHTTPRequestHandler):
                 dl_proc = None
                 source = "youtube"
                 if yt_url:
-                    dl_proc = run_ytdlp(yt_url, ["--extractor-args", "youtube:player_client=ios,android,web"], timeout_sec=30)
+                    dl_proc = run_ytdlp(yt_url, ["--extractor-args", "youtube:player_client=android_vr,tv,ios"], timeout_sec=28)
 
-                # אם יוטיוב חסם בשרת ענן או נכשל, גיבוי אוטומטי לשירים מלאים מ-SoundCloud
+                if (not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path)) and query_text:
+                    dl_proc = run_ytdlp(f"ytsearch1:{query_text}", ["--extractor-args", "youtube:player_client=android_vr,tv,ios"], timeout_sec=28)
+
+                # אם יוטיוב חסם לגמרי, גיבוי לשירים מלאים מ-SoundCloud (רק אם הכותרת תואמת לבקשה)
                 if (not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path)) and query_text:
                     source = "soundcloud"
-                    dl_proc = run_ytdlp(f"scsearch1:{query_text}", timeout_sec=30)
+                    sc_proc = run_ytdlp(f"scsearch1:{query_text}", timeout_sec=25)
+                    if sc_proc and sc_proc.returncode == 0 and os.path.isfile(mp3_path):
+                        sc_lines = [ln.strip() for ln in (sc_proc.stdout or "").splitlines() if ln.strip()]
+                        sc_title = sc_lines[0] if sc_lines else ""
+                        q_words = [w for w in query_text.split() if len(w) >= 2]
+                        if q_words and not any(w in sc_title for w in q_words):
+                            try:
+                                os.remove(mp3_path)
+                            except Exception:
+                                pass
+                        else:
+                            dl_proc = sc_proc
 
                 if not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path):
                     err_msg = (dl_proc.stderr or "")[:180] if dl_proc else "no_proc"
