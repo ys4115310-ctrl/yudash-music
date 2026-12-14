@@ -45,10 +45,12 @@ class MusicHandler(BaseHTTPRequestHandler):
         if path == "/extract":
             qs = urllib.parse.parse_qs(parsed.query)
             yt_url = (qs.get("url") or [""])[0].strip()
-            if not yt_url:
+            query_text = (qs.get("q") or [""])[0].strip()
+            if not yt_url and not query_text:
                 return self._send_json(400, {"ok": False, "error": "missing_url"})
 
-            file_id = hashlib.md5(yt_url.encode("utf-8")).hexdigest()[:12]
+            cache_key = yt_url or f"q:{query_text}"
+            file_id = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:12]
             out_tpl = os.path.join(CACHE_DIR, f"{file_id}.%(ext)s")
             mp3_path = os.path.join(CACHE_DIR, f"{file_id}.mp3")
             host = self.headers.get("Host", f"localhost:{PORT}")
@@ -56,32 +58,43 @@ class MusicHandler(BaseHTTPRequestHandler):
             audio_url = f"{proto}://{host}/file/{file_id}.mp3"
 
             if os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 8000:
-                return self._send_json(200, {"ok": True, "title": "Track", "audioUrl": audio_url})
+                return self._send_json(200, {"ok": True, "title": query_text or "Track", "audioUrl": audio_url})
+
+            def run_ytdlp(target, extra_args=None, timeout_sec=35):
+                cmd = [
+                    "yt-dlp",
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--socket-timeout", "12",
+                    "--match-filter", "duration <= 600",
+                    "--no-simulate",
+                    "--print", "%(title)s",
+                    "-x", "--audio-format", "mp3", "--audio-quality", "5",
+                    "-o", out_tpl,
+                ]
+                if extra_args:
+                    cmd.extend(extra_args)
+                cmd.append(target)
+                return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
 
             try:
-                # הורדה והמרה ל-MP3 בקריאה אחת מהירה (עד 10 דקות אורך)
-                dl_proc = subprocess.run(
-                    [
-                        "yt-dlp",
-                        "--no-playlist",
-                        "--no-warnings",
-                        "--socket-timeout", "15",
-                        "--extractor-args", "youtube:player_client=android,web",
-                        "--match-filter", "duration <= 600",
-                        "--no-simulate",
-                        "--print", "%(title)s",
-                        "-x", "--audio-format", "mp3", "--audio-quality", "5",
-                        "-o", out_tpl,
-                        yt_url,
-                    ],
-                    capture_output=True, text=True, timeout=60
-                )
-                if dl_proc.returncode != 0 or not os.path.isfile(mp3_path):
-                    return self._send_json(500, {"ok": False, "error": "download_failed"})
+                dl_proc = None
+                source = "youtube"
+                if yt_url:
+                    dl_proc = run_ytdlp(yt_url, ["--extractor-args", "youtube:player_client=ios,android,web"], timeout_sec=30)
+
+                # אם יוטיוב חסם בשרת ענן או נכשל, גיבוי אוטומטי לשירים מלאים מ-SoundCloud
+                if (not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path)) and query_text:
+                    source = "soundcloud"
+                    dl_proc = run_ytdlp(f"scsearch1:{query_text}", timeout_sec=30)
+
+                if not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path):
+                    err_msg = (dl_proc.stderr or "")[:180] if dl_proc else "no_proc"
+                    return self._send_json(500, {"ok": False, "error": "download_failed", "detail": err_msg})
 
                 lines = [ln.strip() for ln in (dl_proc.stdout or "").splitlines() if ln.strip()]
-                title = lines[0] if lines else "Track"
-                return self._send_json(200, {"ok": True, "title": title, "audioUrl": audio_url})
+                title = lines[0] if lines else (query_text or "Track")
+                return self._send_json(200, {"ok": True, "title": title, "audioUrl": audio_url, "source": source})
             except Exception as exc:
                 return self._send_json(500, {"ok": False, "error": str(exc)})
 
