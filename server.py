@@ -11,10 +11,30 @@ import yt_dlp
 
 PORT = int(os.environ.get("PORT", "8080"))
 CACHE_DIR = "/tmp/music_cache"
+COOKIES_PATH = "/tmp/yt_cookies.txt"
 MAX_AGE_SEC = 1800
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-INVIDIOUS_INSTANCES = ["https://inv.nadeko.net", "https://yewtu.be"]
+# אופציונלי: אם הוגדר משתנה סביבה YOUTUBE_COOKIES ב-Render, נשמור אותו כקובץ עוגיות ל-yt-dlp
+if os.environ.get("YOUTUBE_COOKIES", "").strip():
+    try:
+        with open(COOKIES_PATH, "w", encoding="utf-8") as cf:
+            cf.write(os.environ["YOUTUBE_COOKIES"].strip() + "\n")
+    except Exception:
+        pass
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+    "https://iv.datura.network",
+]
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+]
 
 
 def extract_yt_id(url_str):
@@ -30,18 +50,51 @@ def find_cached_file(file_id):
     return None, None
 
 
-def ytdlp_download(target, out_tpl, player_clients=None):
+def normalize_tokens(text):
+    clean = re.sub(r"[^\w\u0590-\u05FF]+", " ", (text or "").lower())
+    stop = {"של", "את", "השיר", "שיר", "שירים", "אלבום", "קליפ", "רשמי", "אודיו", "official", "audio", "video", "lyrics"}
+    return [w for w in clean.split() if len(w) >= 2 and w not in stop]
+
+
+def is_title_relevant(candidate_title, query_text):
+    q_toks = normalize_tokens(query_text)
+    if not q_toks:
+        return True
+    c_norm = " ".join(normalize_tokens(candidate_title))
+    if not c_norm:
+        return False
+    hits = sum(1 for w in q_toks if w in c_norm)
+    if len(q_toks) >= 3:
+        return hits >= len(q_toks) - 1
+    if len(q_toks) == 2:
+        return hits >= 2
+    return hits >= 1
+
+
+def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
     opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
-        "outtmpl": out_tpl,
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": 8,
-        "match_filter": yt_dlp.utils.match_filter_func("duration <= 600"),
+        "socket_timeout": 6,
+        "retries": 1,
+        "fragment_retries": 1,
+        "source_address": "0.0.0.0",
+        "geo_bypass": True,
+        "match_filter": yt_dlp.utils.match_filter_func(f"duration <= {int(max_dur)}"),
     }
+    if out_tpl:
+        opts["outtmpl"] = out_tpl
     if player_clients:
         opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
+    if os.path.isfile(COOKIES_PATH):
+        opts["cookiefile"] = COOKIES_PATH
+    return opts
+
+
+def ytdlp_download(target, out_tpl, player_clients=None, max_dur=900):
+    opts = build_ytdlp_opts(out_tpl, player_clients, max_dur)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=True)
         if isinstance(info, dict) and "entries" in info and info["entries"]:
@@ -49,7 +102,33 @@ def ytdlp_download(target, out_tpl, player_clients=None):
         return (info or {}).get("title") or "Track"
 
 
-def try_invidious_download(video_id, out_path_base):
+def ytdlp_search_soundcloud(query_text, out_tpl, max_dur=900):
+    search_opts = build_ytdlp_opts(None, None, max_dur)
+    search_opts["extract_flat"] = False
+    with yt_dlp.YoutubeDL(search_opts) as ydl:
+        info = ydl.extract_info(f"scsearch3:{query_text}", download=False)
+    entries = (info or {}).get("entries") or []
+    best = None
+    best_score = -1
+    q_toks = normalize_tokens(query_text)
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        t = ent.get("title") or ""
+        if not is_title_relevant(t, query_text):
+            continue
+        c_norm = " ".join(normalize_tokens(t))
+        score = sum(1 for w in q_toks if w in c_norm)
+        if score > best_score and (ent.get("webpage_url") or ent.get("url")):
+            best_score = score
+            best = ent
+    if not best:
+        return None
+    target_url = best.get("webpage_url") or best.get("url")
+    return ytdlp_download(target_url, out_tpl, None, max_dur)
+
+
+def try_invidious_download(video_id, out_path_base, max_dur=900):
     if not video_id:
         return None, None, None
     for inst in INVIDIOUS_INSTANCES:
@@ -59,7 +138,7 @@ def try_invidious_download(video_id, out_path_base):
                 if resp.status != 200:
                     continue
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                if int(data.get("lengthSeconds") or 0) > 600:
+                if int(data.get("lengthSeconds") or 0) > max_dur:
                     return None, None, None
                 title = data.get("title") or "Track"
                 streams = [
@@ -67,11 +146,46 @@ def try_invidious_download(video_id, out_path_base):
                     if str(s.get("type", "")).startswith("audio/") and s.get("url")
                 ]
                 streams.sort(key=lambda s: 0 if "mp4" in str(s.get("type", "")) else 1)
-                for st in streams[:1]:
+                for st in streams[:2]:
                     ext = "m4a" if "mp4" in str(st.get("type", "")) else "webm"
                     dest = f"{out_path_base}.{ext}"
                     sreq = urllib.request.Request(st["url"], headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(sreq, timeout=10) as sresp:
+                    with urllib.request.urlopen(sreq, timeout=8) as sresp:
+                        if sresp.status == 200:
+                            raw = sresp.read()
+                            if len(raw) > 12000:
+                                with open(dest, "wb") as wf:
+                                    wf.write(raw)
+                                return dest, os.path.basename(dest), title
+        except Exception:
+            continue
+    return None, None, None
+
+
+def try_piped_download(video_id, out_path_base, max_dur=900):
+    if not video_id:
+        return None, None, None
+    for inst in PIPED_INSTANCES:
+        try:
+            req = urllib.request.Request(f"{inst}/streams/{video_id}", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if int(data.get("duration") or 0) > max_dur:
+                    return None, None, None
+                title = data.get("title") or "Track"
+                streams = [
+                    s for s in (data.get("audioStreams") or [])
+                    if s.get("url")
+                ]
+                streams.sort(key=lambda s: 0 if "mp4" in str(s.get("mimeType", "")) else 1)
+                for st in streams[:2]:
+                    mime = str(st.get("mimeType", ""))
+                    ext = "m4a" if "mp4" in mime else "webm"
+                    dest = f"{out_path_base}.{ext}"
+                    sreq = urllib.request.Request(st["url"], headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(sreq, timeout=8) as sresp:
                         if sresp.status == 200:
                             raw = sresp.read()
                             if len(raw) > 12000:
@@ -116,6 +230,11 @@ class MusicHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             yt_url = (qs.get("url") or [""])[0].strip()
             query_text = (qs.get("q") or [""])[0].strip()
+            try:
+                max_dur = max(300, min(3600, int((qs.get("max_dur") or ["900"])[0])))
+            except Exception:
+                max_dur = 900
+
             if not yt_url and not query_text:
                 return self._send_json(400, {"ok": False, "error": "missing_url"})
 
@@ -134,30 +253,40 @@ class MusicHandler(BaseHTTPRequestHandler):
                     "fileName": cached_fname
                 })
 
-            last_err = ""
+            errors = []
             title = query_text or "Track"
-            source = "youtube"
+            yt_id = extract_yt_id(yt_url)
 
-            # 1. ניסיון מהיר ביוטיוב דרך yt_dlp ישירות בזיכרון
-            target = yt_url if yt_url else f"ytsearch1:{query_text}"
-            for clients in (["android_vr", "tv"], ["ios", "mweb"]):
-                try:
-                    title = ytdlp_download(target, out_tpl, clients)
-                    saved_path, saved_fname = find_cached_file(file_id)
-                    if saved_path:
-                        return self._send_json(200, {
-                            "ok": True,
-                            "title": title,
-                            "audioUrl": f"{proto}://{host}/file/{saved_fname}",
-                            "fileName": saved_fname,
-                            "source": source
-                        })
-                except Exception as exc:
-                    last_err = str(exc)[:220]
+            # 1. ניסיון מהיר ביוטיוב דרך yt_dlp (IPv4 + לקוחות מרובים)
+            if yt_url or query_text:
+                target = yt_url if yt_url else f"ytsearch1:{query_text}"
+                for clients in (["tv_embedded", "android_vr"], ["ios", "mweb"]):
+                    try:
+                        title = ytdlp_download(target, out_tpl, clients, max_dur)
+                        saved_path, saved_fname = find_cached_file(file_id)
+                        if saved_path:
+                            return self._send_json(200, {
+                                "ok": True,
+                                "title": title,
+                                "audioUrl": f"{proto}://{host}/file/{saved_fname}",
+                                "fileName": saved_fname,
+                                "source": "youtube"
+                            })
+                    except Exception as exc:
+                        errors.append(f"yt({clients[0]}): {str(exc)[:110]}")
 
-            # 2. גיבוי Invidious (אם יש URL יוטיוב)
-            if yt_url:
-                inv_path, inv_fname, inv_title = try_invidious_download(extract_yt_id(yt_url), os.path.join(CACHE_DIR, file_id))
+            # 2. גיבוי Piped + Invidious (אם יש מזהה יוטיוב)
+            if yt_id:
+                piped_path, piped_fname, piped_title = try_piped_download(yt_id, os.path.join(CACHE_DIR, file_id), max_dur)
+                if piped_path:
+                    return self._send_json(200, {
+                        "ok": True,
+                        "title": piped_title or title,
+                        "audioUrl": f"{proto}://{host}/file/{piped_fname}",
+                        "fileName": piped_fname,
+                        "source": "piped"
+                    })
+                inv_path, inv_fname, inv_title = try_invidious_download(yt_id, os.path.join(CACHE_DIR, file_id), max_dur)
                 if inv_path:
                     return self._send_json(200, {
                         "ok": True,
@@ -166,24 +295,31 @@ class MusicHandler(BaseHTTPRequestHandler):
                         "fileName": inv_fname,
                         "source": "invidious"
                     })
+                errors.append("piped+invidious: unavailable")
 
-            # 3. גיבוי SoundCloud לשירים מלאים
+            # 3. גיבוי SoundCloud מדויק (בודק שהתוצאה תואמת לשיר המבוקש!)
             if query_text:
                 try:
-                    sc_title = ytdlp_download(f"scsearch1:{query_text}", out_tpl, None)
-                    saved_path, saved_fname = find_cached_file(file_id)
-                    if saved_path:
-                        return self._send_json(200, {
-                            "ok": True,
-                            "title": sc_title or title,
-                            "audioUrl": f"{proto}://{host}/file/{saved_fname}",
-                            "fileName": saved_fname,
-                            "source": "soundcloud"
-                        })
+                    sc_title = ytdlp_search_soundcloud(query_text, out_tpl, max_dur)
+                    if sc_title:
+                        saved_path, saved_fname = find_cached_file(file_id)
+                        if saved_path:
+                            return self._send_json(200, {
+                                "ok": True,
+                                "title": sc_title,
+                                "audioUrl": f"{proto}://{host}/file/{saved_fname}",
+                                "fileName": saved_fname,
+                                "source": "soundcloud"
+                            })
+                    errors.append("soundcloud: no matching track")
                 except Exception as exc:
-                    last_err = str(exc)[:220]
+                    errors.append(f"soundcloud: {str(exc)[:110]}")
 
-            return self._send_json(500, {"ok": False, "error": "download_failed", "detail": last_err})
+            return self._send_json(500, {
+                "ok": False,
+                "error": "download_failed",
+                "detail": " | ".join(errors)[:400]
+            })
 
         if path.startswith("/file/"):
             fname = os.path.basename(path)
