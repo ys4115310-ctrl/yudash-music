@@ -19,26 +19,31 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 HAS_COOKIES = False
 COOKIES_LINE_COUNT = 0
 
+HAS_AUTH_COOKIE = False
+
 def normalize_netscape_cookies(raw_text):
     text = (raw_text or "").strip().replace("\r\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
-    # אם Render שיטח ירידות שורה לרווחים, מפרידים לפני דומיינים (.youtube.com / .google.com)
+    # אם Render שיטח ירידות שורה לרווחים, מפרידים לפני דומיינים (כולל #HttpOnly_)
     if "\n" not in text and (".youtube.com" in text or ".google.com" in text):
-        text = re.sub(r"\s+(?=\.(?:youtube|google)\.com\b)", "\n", text)
+        text = re.sub(r"\s+(?=(?:#HttpOnly_)?\.(?:youtube|google)\.com\b)", "\n", text)
     lines = ["# Netscape HTTP Cookie File"]
     valid = 0
+    has_auth = False
     for line in text.splitlines():
         s = line.strip()
-        if not s or s.startswith("#"):
+        if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
             continue
         parts = s.split("\t") if "\t" in s else re.split(r"\s+", s, maxsplit=6)
         if len(parts) >= 7:
+            if parts[5] in ("SID", "HSID", "SSID", "LOGIN_INFO", "__Secure-1PSID", "__Secure-3PSID"):
+                has_auth = True
             lines.append("\t".join(parts[:7]))
             valid += 1
-    return "\n".join(lines) + "\n", valid
+    return "\n".join(lines) + "\n", valid, has_auth
 
 if os.environ.get("YOUTUBE_COOKIES", "").strip():
     try:
-        norm_ck, COOKIES_LINE_COUNT = normalize_netscape_cookies(os.environ["YOUTUBE_COOKIES"])
+        norm_ck, COOKIES_LINE_COUNT, HAS_AUTH_COOKIE = normalize_netscape_cookies(os.environ["YOUTUBE_COOKIES"])
         if COOKIES_LINE_COUNT > 0:
             with open(COOKIES_PATH, "w", encoding="utf-8") as cf:
                 cf.write(norm_ck)
@@ -420,6 +425,7 @@ class MusicHandler(BaseHTTPRequestHandler):
                 "service": "yudash-music-extractor",
                 "cookies": HAS_COOKIES,
                 "cookiesLines": COOKIES_LINE_COUNT,
+                "hasAuthCookie": HAS_AUTH_COOKIE,
                 "cobaltCount": len(_DYNAMIC_CACHE["cobalt"]["list"]),
                 "invidiousCount": len(_DYNAMIC_CACHE["invidious"]["list"]),
             })
