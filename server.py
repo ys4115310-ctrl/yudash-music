@@ -428,6 +428,11 @@ class MusicHandler(BaseHTTPRequestHandler):
                             })
                     except Exception as exc:
                         err_s = str(exc)
+                        if not yt_id:
+                            m_id = re.search(r"\[youtube\]\s*([A-Za-z0-9_-]{11})", err_s)
+                            if m_id:
+                                yt_id = m_id.group(1)
+                                yt_url = f"https://www.youtube.com/watch?v={yt_id}"
                         errors.append(f"yt({clients[0]}): {err_s[:90]}")
                         if "not a bot" in err_s.lower() and not HAS_COOKIES:
                             break
