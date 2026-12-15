@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import yt_dlp
 
 PORT = int(os.environ.get("PORT", "8080"))
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 CACHE_DIR = "/tmp/music_cache"
 COOKIES_PATH = "/tmp/yt_cookies.txt"
 MAX_AGE_SEC = 1800
@@ -309,6 +310,8 @@ def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
         opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
     if HAS_COOKIES and os.path.isfile(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     return opts
 
 
@@ -428,6 +431,7 @@ class MusicHandler(BaseHTTPRequestHandler):
                 "hasAuthCookie": HAS_AUTH_COOKIE,
                 "cobaltCount": len(_DYNAMIC_CACHE["cobalt"]["list"]),
                 "invidiousCount": len(_DYNAMIC_CACHE["invidious"]["list"]),
+                "hasProxy": bool(PROXY_URL),
             })
 
         if path == "/extract":
@@ -465,7 +469,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             # 1. ניסיון מהיר ביוטיוב דרך yt_dlp
             if yt_url or query_text:
                 target = yt_url if yt_url else f"ytsearch1:{query_text}"
-                client_list = (["web_safari"], ["web"], ["web_creator", "mweb"]) if HAS_COOKIES else (["tv_embedded", "android_vr"], ["android_sdkless", "ios"])
+                client_list = (["mweb", "web_safari"], ["web"], ["tv_embedded"]) if HAS_COOKIES else (["mweb", "tv_embedded"], ["android_vr", "ios"])
                 for clients in client_list:
                     try:
                         title = ytdlp_download(target, out_tpl, clients, max_dur)
