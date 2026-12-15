@@ -455,7 +455,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             # 1. ניסיון מהיר ביוטיוב דרך yt_dlp
             if yt_url or query_text:
                 target = yt_url if yt_url else f"ytsearch1:{query_text}"
-                client_list = (["web", "mweb"], ["tv_embedded", "android_vr"]) if HAS_COOKIES else (["tv_embedded", "android_vr"], ["android_sdkless", "ios"])
+                client_list = (["web_safari"], None, ["mweb", "web"]) if HAS_COOKIES else (["tv_embedded", "android_vr"], ["android_sdkless", "ios"])
                 for clients in client_list:
                     try:
                         title = ytdlp_download(target, out_tpl, clients, max_dur)
@@ -475,7 +475,7 @@ class MusicHandler(BaseHTTPRequestHandler):
                             if m_id:
                                 yt_id = m_id.group(1)
                                 yt_url = f"https://www.youtube.com/watch?v={yt_id}"
-                        errors.append(f"yt({clients[0]}): {err_s[:85]}")
+                        errors.append(f"yt({clients[0] if clients else 'default'}): {err_s[:85]}")
                         if "not a bot" in err_s.lower() and not HAS_COOKIES:
                             break
 
