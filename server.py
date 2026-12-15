@@ -16,12 +16,15 @@ MAX_AGE_SEC = 1800
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 # אופציונלי: אם הוגדר משתנה סביבה YOUTUBE_COOKIES ב-Render, נשמור אותו כקובץ עוגיות ל-yt-dlp
+HAS_COOKIES = False
 if os.environ.get("YOUTUBE_COOKIES", "").strip():
     try:
+        raw_ck = os.environ["YOUTUBE_COOKIES"].strip().replace("\\n", "\n")
         with open(COOKIES_PATH, "w", encoding="utf-8") as cf:
-            cf.write(os.environ["YOUTUBE_COOKIES"].strip() + "\n")
+            cf.write(raw_ck + "\n")
+        HAS_COOKIES = os.path.isfile(COOKIES_PATH) and os.path.getsize(COOKIES_PATH) > 20
     except Exception:
-        pass
+        HAS_COOKIES = False
 
 INVIDIOUS_INSTANCES = [
     "https://inv.nadeko.net",
@@ -266,7 +269,7 @@ class MusicHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/" or path == "/health":
-            return self._send_json(200, {"ok": True, "service": "yudash-music-extractor"})
+            return self._send_json(200, {"ok": True, "service": "yudash-music-extractor", "cookies": HAS_COOKIES})
 
         if path == "/extract":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -315,7 +318,10 @@ class MusicHandler(BaseHTTPRequestHandler):
                                 "source": "youtube"
                             })
                     except Exception as exc:
-                        errors.append(f"yt({clients[0]}): {str(exc)[:90]}")
+                        err_s = str(exc)
+                        errors.append(f"yt({clients[0]}): {err_s[:90]}")
+                        if "not a bot" in err_s.lower() and not HAS_COOKIES:
+                            break
 
             # 2. גיבוי Piped + Invidious (אם יש מזהה יוטיוב)
             if yt_id:
