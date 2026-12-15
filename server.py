@@ -76,7 +76,7 @@ def extract_yt_id(url_str):
 
 
 def find_cached_file(file_id):
-    for ext in ("mp3", "m4a", "webm", "ogg", "opus"):
+    for ext in ("mp3", "m4a", "webm", "ogg", "opus", "mp4"):
         p = os.path.join(CACHE_DIR, f"{file_id}.{ext}")
         if os.path.isfile(p) and os.path.getsize(p) > 8000:
             return p, f"{file_id}.{ext}"
@@ -289,7 +289,7 @@ def race_yt_fallbacks(yt_url, yt_id, out_path_base, fallback_title, max_dur, tim
 def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
     is_safari = bool(player_clients and "web_safari" in player_clients)
     opts = {
-        "format": "best[ext=mp4]/best/bestaudio*" if is_safari else "bestaudio[ext=m4a]/bestaudio/best/bestaudio*",
+        "format": "ba/b" if not is_safari else "b/ba",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -465,7 +465,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             # 1. ניסיון מהיר ביוטיוב דרך yt_dlp
             if yt_url or query_text:
                 target = yt_url if yt_url else f"ytsearch1:{query_text}"
-                client_list = (["web_safari"], None, ["mweb", "web"]) if HAS_COOKIES else (["tv_embedded", "android_vr"], ["android_sdkless", "ios"])
+                client_list = (["web_safari"], ["web"], ["web_creator", "mweb"]) if HAS_COOKIES else (["tv_embedded", "android_vr"], ["android_sdkless", "ios"])
                 for clients in client_list:
                     try:
                         title = ytdlp_download(target, out_tpl, clients, max_dur)
