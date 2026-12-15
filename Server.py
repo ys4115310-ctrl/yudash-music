@@ -1,20 +1,454 @@
+import concurrent.futures
 import hashlib
 import json
 import os
-import subprocess
+import re
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import yt_dlp
 
 PORT = int(os.environ.get("PORT", "8080"))
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
+RAPIDAPI_HOST = os.environ.get("RAPIDAPI_HOST", "youtube-mp36.p.rapidapi.com").strip()
 CACHE_DIR = "/tmp/music_cache"
-MAX_AGE_SEC = 1800  # ניקוי אוטומטי של שירים ישנים אחרי 30 דקות
+COOKIES_PATH = "/tmp/yt_cookies.txt"
+MAX_AGE_SEC = 1800
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+HAS_COOKIES = False
+COOKIES_LINE_COUNT = 0
 
-def cleanup_old_files():
+HAS_AUTH_COOKIE = False
+
+def normalize_netscape_cookies(raw_text):
+    text = (raw_text or "").strip().replace("\r\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+    # אם Render שיטח ירידות שורה לרווחים, מפרידים לפני דומיינים (כולל #HttpOnly_)
+    if "\n" not in text and (".youtube.com" in text or ".google.com" in text):
+        text = re.sub(r"\s+(?=(?:#HttpOnly_)?\.(?:youtube|google)\.com\b)", "\n", text)
+    lines = ["# Netscape HTTP Cookie File"]
+    valid = 0
+    has_auth = False
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
+            continue
+        parts = s.split("\t") if "\t" in s else re.split(r"\s+", s, maxsplit=6)
+        if len(parts) >= 7:
+            if parts[5] in ("SID", "HSID", "SSID", "LOGIN_INFO", "__Secure-1PSID", "__Secure-3PSID"):
+                has_auth = True
+            lines.append("\t".join(parts[:7]))
+            valid += 1
+    return "\n".join(lines) + "\n", valid, has_auth
+
+if os.environ.get("YOUTUBE_COOKIES", "").strip():
+    try:
+        norm_ck, COOKIES_LINE_COUNT, HAS_AUTH_COOKIE = normalize_netscape_cookies(os.environ["YOUTUBE_COOKIES"])
+        if COOKIES_LINE_COUNT > 0:
+            with open(COOKIES_PATH, "w", encoding="utf-8") as cf:
+                cf.write(norm_ck)
+            HAS_COOKIES = True
+    except Exception:
+        HAS_COOKIES = False
+        COOKIES_LINE_COUNT = 0
+
+STATIC_INVIDIOUS = [
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+]
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+]
+
+_DYNAMIC_CACHE = {
+    "cobalt": {"ts": 0, "list": []},
+    "invidious": {"ts": 0, "list": list(STATIC_INVIDIOUS)},
+}
+
+
+def extract_yt_id(url_str):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url_str or "")
+    return m.group(1) if m else ""
+
+
+def find_cached_file(file_id):
+    for ext in ("mp3", "m4a", "webm", "ogg", "opus", "mp4"):
+        p = os.path.join(CACHE_DIR, f"{file_id}.{ext}")
+        if os.path.isfile(p) and os.path.getsize(p) > 8000:
+            return p, f"{file_id}.{ext}"
+    return None, None
+
+
+def normalize_hebrew_word(w):
+    w = w.replace("יי", "י").replace("וו", "ו")
+    for a, b in (("ם", "מ"), ("ן", "נ"), ("ץ", "צ"), ("ף", "פ"), ("ך", "כ")):
+        w = w.replace(a, b)
+    return w
+
+
+def normalize_tokens(text):
+    clean = re.sub(r"[^\w\u0590-\u05FF]+", " ", (text or "").lower())
+    stop = {"של", "את", "השיר", "שיר", "שירים", "אלבום", "קליפ", "רשמי", "אודיו", "מילים", "official", "audio", "video", "lyrics"}
+    return [normalize_hebrew_word(w) for w in clean.split() if len(w) >= 2 and w not in stop]
+
+
+def is_title_relevant(candidate_title, query_text):
+    q_toks = normalize_tokens(query_text)
+    if not q_toks:
+        return True
+    c_norm = " ".join(normalize_tokens(candidate_title))
+    if not c_norm:
+        return False
+    hits = sum(1 for w in q_toks if w in c_norm)
+    if len(q_toks) >= 3:
+        return hits >= len(q_toks) - 1
+    if len(q_toks) == 2:
+        return hits >= 2
+    return hits >= 1
+
+
+def refresh_dynamic_instances():
+    now = time.time()
+    if now - _DYNAMIC_CACHE["cobalt"]["ts"] >= 600:
+        found = []
+        try:
+            req = urllib.request.Request("https://instances.cobalt.best/api/instances.json", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    arr = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    if isinstance(arr, list):
+                        for item in arr:
+                            if not isinstance(item, dict):
+                                continue
+                            api_url = str(item.get("api") or "").strip().rstrip("/")
+                            if not api_url:
+                                continue
+                            if not api_url.startswith("http"):
+                                api_url = "https://" + api_url
+                            if item.get("online") and item.get("services", {}).get("youtube", True):
+                                if not item.get("info", {}).get("auth") and not item.get("turnstile"):
+                                    found.append(api_url)
+        except Exception:
+            pass
+        _DYNAMIC_CACHE["cobalt"] = {"ts": now, "list": found[:6]}
+
+    if now - _DYNAMIC_CACHE["invidious"]["ts"] >= 600:
+        found_inv = list(STATIC_INVIDIOUS)
+        try:
+            req = urllib.request.Request("https://api.invidious.io/instances.json?sort_by=health", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    arr = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    if isinstance(arr, list):
+                        for entry in arr:
+                            if not isinstance(entry, list) or len(entry) < 2:
+                                continue
+                            meta = entry[1] if isinstance(entry[1], dict) else {}
+                            if meta.get("type") == "https" and meta.get("api") and meta.get("uri"):
+                                uri = str(meta["uri"]).rstrip("/")
+                                if uri not in found_inv:
+                                    found_inv.append(uri)
+        except Exception:
+            pass
+        _DYNAMIC_CACHE["invidious"] = {"ts": now, "list": found_inv[:6]}
+
+
+def try_single_cobalt(inst, yt_url, out_path_base, fallback_title):
+    try:
+        payload = json.dumps({
+            "url": yt_url,
+            "downloadMode": "audio",
+            "audioFormat": "mp3",
+            "filenameStyle": "basic",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            inst,
+            data=payload,
+            headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            dl_url = data.get("url")
+            if not dl_url:
+                return None
+            dest = f"{out_path_base}.mp3"
+            sreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(sreq, timeout=6) as sresp:
+                if sresp.status == 200:
+                    raw = sresp.read()
+                    if len(raw) > 12000 and raw[0:1] not in (b"{", b"<"):
+                        with open(dest, "wb") as wf:
+                            wf.write(raw)
+                        return dest, os.path.basename(dest), fallback_title, "cobalt"
+    except Exception:
+        pass
+    return None
+
+
+def try_single_piped(inst, video_id, out_path_base, max_dur):
+    try:
+        req = urllib.request.Request(f"{inst}/streams/{video_id}", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if int(data.get("duration") or 0) > max_dur:
+                return None
+            title = data.get("title") or "Track"
+            streams = [s for s in (data.get("audioStreams") or []) if s.get("url")]
+            streams.sort(key=lambda s: 0 if "mp4" in str(s.get("mimeType", "")) else 1)
+            for st in streams[:1]:
+                mime = str(st.get("mimeType", ""))
+                ext = "m4a" if "mp4" in mime else "webm"
+                dest = f"{out_path_base}.{ext}"
+                sreq = urllib.request.Request(st["url"], headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(sreq, timeout=6) as sresp:
+                    if sresp.status == 200:
+                        raw = sresp.read()
+                        if len(raw) > 12000:
+                            with open(dest, "wb") as wf:
+                                wf.write(raw)
+                            return dest, os.path.basename(dest), title, "piped"
+    except Exception:
+        pass
+    return None
+
+
+def try_single_invidious(inst, video_id, out_path_base, max_dur):
+    try:
+        req = urllib.request.Request(f"{inst}/api/v1/videos/{video_id}", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if int(data.get("lengthSeconds") or 0) > max_dur:
+                return None
+            title = data.get("title") or "Track"
+            streams = [
+                s for s in (data.get("adaptiveFormats") or [])
+                if str(s.get("type", "")).startswith("audio/") and s.get("url")
+            ]
+            streams.sort(key=lambda s: 0 if "mp4" in str(s.get("type", "")) else 1)
+            for st in streams[:1]:
+                ext = "m4a" if "mp4" in str(st.get("type", "")) else "webm"
+                dest = f"{out_path_base}.{ext}"
+                sreq = urllib.request.Request(st["url"], headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(sreq, timeout=6) as sresp:
+                    if sresp.status == 200:
+                        raw = sresp.read()
+                        if len(raw) > 12000:
+                            with open(dest, "wb") as wf:
+                                wf.write(raw)
+                            return dest, os.path.basename(dest), title, "invidious"
+    except Exception:
+        pass
+    return None
+
+
+def race_yt_fallbacks(yt_url, yt_id, out_path_base, fallback_title, max_dur, timeout_sec=6.5):
+    if not _DYNAMIC_CACHE["cobalt"]["list"]:
+        refresh_dynamic_instances()
+
+    tasks = []
+    cobalt_list = _DYNAMIC_CACHE["cobalt"]["list"][:3]
+    inv_list = _DYNAMIC_CACHE["invidious"]["list"][:3]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        if yt_url:
+            for inst in cobalt_list:
+                tasks.append(pool.submit(try_single_cobalt, inst, yt_url, out_path_base, fallback_title))
+        if yt_id:
+            for inst in PIPED_INSTANCES[:3]:
+                tasks.append(pool.submit(try_single_piped, inst, yt_id, out_path_base, max_dur))
+            for inst in inv_list:
+                tasks.append(pool.submit(try_single_invidious, inst, yt_id, out_path_base, max_dur))
+
+        if not tasks:
+            return None
+
+        deadline = time.time() + timeout_sec
+        for fut in concurrent.futures.as_completed(tasks, timeout=timeout_sec):
+            try:
+                res = fut.result()
+                if res:
+                    return res
+            except Exception:
+                pass
+            if time.time() >= deadline:
+                break
+    return None
+
+
+def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
+    is_safari = bool(player_clients and "web_safari" in player_clients)
+    opts = {
+        "format": "ba/b" if not is_safari else "b/ba",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 5,
+        "retries": 1,
+        "fragment_retries": 1,
+        "source_address": "0.0.0.0",
+        "geo_bypass": True,
+        "remote_components": ["ejs:github"],
+        "match_filter": yt_dlp.utils.match_filter_func(f"duration <= {int(max_dur)}"),
+    }
+    if is_safari and out_tpl:
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "128"}]
+    if out_tpl:
+        opts["outtmpl"] = out_tpl
+    if player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
+    if HAS_COOKIES and os.path.isfile(COOKIES_PATH):
+        opts["cookiefile"] = COOKIES_PATH
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
+    return opts
+
+
+def ytdlp_download(target, out_tpl, player_clients=None, max_dur=900):
+    opts = build_ytdlp_opts(out_tpl, player_clients, max_dur)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=True)
+        if isinstance(info, dict) and "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        return (info or {}).get("title") or "Track"
+
+
+def ytdlp_search_and_download(search_prefix, query_text, out_tpl, player_clients=None, max_dur=900, exclude_id=""):
+    search_opts = build_ytdlp_opts(None, player_clients, max_dur)
+    search_opts["extract_flat"] = True
+    with yt_dlp.YoutubeDL(search_opts) as ydl:
+        info = ydl.extract_info(f"{search_prefix}:{query_text}", download=False)
+    entries = (info or {}).get("entries") or []
+    best = None
+    best_score = -1
+    q_toks = normalize_tokens(query_text)
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        ent_id = ent.get("id") or ""
+        if exclude_id and ent_id == exclude_id:
+            continue
+        t = ent.get("title") or ""
+        if not is_title_relevant(t, query_text):
+            continue
+        c_norm = " ".join(normalize_tokens(t))
+        score = sum(1 for w in q_toks if w in c_norm)
+        target_u = ent.get("webpage_url") or ent.get("url") or (f"https://www.youtube.com/watch?v={ent_id}" if ent_id else "")
+        if score > best_score and target_u:
+            best_score = score
+            best = target_u
+    if not best:
+        return None
+    return ytdlp_download(best, out_tpl, player_clients, max_dur)
+
+
+def try_rapidapi_download(yt_id, yt_url, out_path_base, fallback_title="Track", max_dur=900):
+    if not RAPIDAPI_KEY or not yt_id:
+        return None
+    full_yt = yt_url or f"https://www.youtube.com/watch?v={yt_id}"
+    if "mp315" in RAPIDAPI_HOST:
+        api_url = f"https://{RAPIDAPI_HOST}/url?url={urllib.parse.quote(full_yt, safe='')}"
+    else:
+        api_url = f"https://{RAPIDAPI_HOST}/dl?id={urllib.parse.quote(yt_id)}"
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(
+                api_url,
+                headers={
+                    "X-RapidAPI-Key": RAPIDAPI_KEY,
+                    "X-RapidAPI-Host": RAPIDAPI_HOST,
+                    "User-Agent": "Mozilla/5.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if resp.status != 200:
+                    return None
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            status = str(data.get("status") or "").lower()
+            if status == "processing" and attempt == 0:
+                time.sleep(1.2)
+                continue
+            dl_url = data.get("link") or data.get("url") or data.get("dlink") or data.get("downloadUrl") or ""
+            if not dl_url and isinstance(data.get("data"), dict):
+                dl_url = data["data"].get("link") or data["data"].get("url") or ""
+            if not dl_url:
+                return None
+            dur = float(data.get("duration") or 0)
+            if dur and dur > max_dur:
+                return None
+            title = data.get("title") or fallback_title
+            dest = f"{out_path_base}.mp3"
+            sreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(sreq, timeout=7) as sresp:
+                if sresp.status == 200:
+                    raw = sresp.read()
+                    if len(raw) > 12000 and raw[0:1] not in (b"{", b"<"):
+                        with open(dest, "wb") as wf:
+                            wf.write(raw)
+                        return dest, os.path.basename(dest), title
+        except Exception:
+            break
+    return None
+
+
+def try_audius_download(query_text, out_path_base, max_dur=900):
+    if not query_text:
+        return None
+    try:
+        q_enc = urllib.parse.quote(query_text)
+        req = urllib.request.Request(
+            f"https://discoveryprovider.audius.co/v1/tracks/search?query={q_enc}&app_name=yudash",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        for tr in (data.get("data") or [])[:5]:
+            title = tr.get("title") or ""
+            artist = (tr.get("user") or {}).get("name") or ""
+            full_title = f"{artist} - {title}".strip(" -")
+            dur = int(tr.get("duration") or 0)
+            if dur > max_dur or not tr.get("id"):
+                continue
+            if not is_title_relevant(full_title, query_text):
+                continue
+            dest = f"{out_path_base}.mp3"
+            sreq = urllib.request.Request(
+                f"https://discoveryprovider.audius.co/v1/tracks/{tr['id']}/stream?app_name=yudash",
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(sreq, timeout=5) as sresp:
+                if sresp.status == 200:
+                    raw = sresp.read()
+                    if len(raw) > 12000:
+                        with open(dest, "wb") as wf:
+                            wf.write(raw)
+                        return dest, os.path.basename(dest), full_title
+    except Exception:
+        pass
+    return None
+
+
+def background_maintenance():
     while True:
+        try:
+            refresh_dynamic_instances()
+        except Exception:
+            pass
         try:
             now = time.time()
             for name in os.listdir(CACHE_DIR):
@@ -40,89 +474,157 @@ class MusicHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/" or path == "/health":
-            return self._send_json(200, {"ok": True, "service": "yudash-music-extractor"})
+            return self._send_json(200, {
+                "ok": True,
+                "service": "yudash-music-extractor",
+                "cookies": HAS_COOKIES,
+                "cookiesLines": COOKIES_LINE_COUNT,
+                "hasAuthCookie": HAS_AUTH_COOKIE,
+                "cobaltCount": len(_DYNAMIC_CACHE["cobalt"]["list"]),
+                "invidiousCount": len(_DYNAMIC_CACHE["invidious"]["list"]),
+                "hasProxy": bool(PROXY_URL),
+                "hasRapidApi": bool(RAPIDAPI_KEY),
+            })
 
         if path == "/extract":
+            started = time.time()
             qs = urllib.parse.parse_qs(parsed.query)
             yt_url = (qs.get("url") or [""])[0].strip()
             query_text = (qs.get("q") or [""])[0].strip()
+            try:
+                max_dur = max(300, min(3600, int((qs.get("max_dur") or ["900"])[0])))
+            except Exception:
+                max_dur = 900
+
             if not yt_url and not query_text:
                 return self._send_json(400, {"ok": False, "error": "missing_url"})
 
             cache_key = yt_url or f"q:{query_text}"
             file_id = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:12]
             out_tpl = os.path.join(CACHE_DIR, f"{file_id}.%(ext)s")
-            mp3_path = os.path.join(CACHE_DIR, f"{file_id}.mp3")
             host = self.headers.get("Host", f"localhost:{PORT}")
             proto = self.headers.get("X-Forwarded-Proto", "https" if "onrender" in host or "koyeb" in host or "hf.space" in host else "http")
-            audio_url = f"{proto}://{host}/file/{file_id}.mp3"
 
-            if os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 8000:
-                return self._send_json(200, {"ok": True, "title": query_text or "Track", "audioUrl": audio_url})
+            cached_path, cached_fname = find_cached_file(file_id)
+            if cached_path:
+                return self._send_json(200, {
+                    "ok": True,
+                    "title": query_text or "Track",
+                    "audioUrl": f"{proto}://{host}/file/{cached_fname}",
+                    "fileName": cached_fname
+                })
 
-            def run_ytdlp(target, extra_args=None, timeout_sec=35):
-                cmd = [
-                    "yt-dlp",
-                    "--no-playlist",
-                    "--no-warnings",
-                    "--socket-timeout", "12",
-                    "--match-filter", "duration <= 600",
-                    "--no-simulate",
-                    "--print", "%(title)s",
-                    "-x", "--audio-format", "mp3", "--audio-quality", "5",
-                    "-o", out_tpl,
-                ]
-                if extra_args:
-                    cmd.extend(extra_args)
-                cmd.append(target)
-                return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+            errors = []
+            title = query_text or "Track"
+            yt_id = extract_yt_id(yt_url)
 
-            try:
-                dl_proc = None
-                source = "youtube"
-                if yt_url:
-                    dl_proc = run_ytdlp(yt_url, ["--extractor-args", "youtube:player_client=android_vr,tv,ios"], timeout_sec=28)
+            # 1. ניסיון מהיר ביוטיוב דרך yt_dlp
+            if yt_url or query_text:
+                target = yt_url if yt_url else f"ytsearch1:{query_text}"
+                client_list = (["mweb", "web_safari"], ["web"], ["tv_embedded"]) if HAS_COOKIES else (["mweb", "tv_embedded"], ["android_vr", "ios"])
+                for clients in client_list:
+                    try:
+                        title = ytdlp_download(target, out_tpl, clients, max_dur)
+                        saved_path, saved_fname = find_cached_file(file_id)
+                        if saved_path:
+                            return self._send_json(200, {
+                                "ok": True,
+                                "title": title,
+                                "audioUrl": f"{proto}://{host}/file/{saved_fname}",
+                                "fileName": saved_fname,
+                                "source": "youtube"
+                            })
+                    except Exception as exc:
+                        err_s = str(exc)
+                        if not yt_id:
+                            m_id = re.search(r"\[youtube\]\s*([A-Za-z0-9_-]{11})", err_s)
+                            if m_id:
+                                yt_id = m_id.group(1)
+                                yt_url = f"https://www.youtube.com/watch?v={yt_id}"
+                        errors.append(f"yt({clients[0] if clients else 'default'}): {err_s[:85]}")
+                        if "not a bot" in err_s.lower() and not HAS_COOKIES:
+                            break
 
-                if (not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path)) and query_text:
-                    dl_proc = run_ytdlp(f"ytsearch1:{query_text}", ["--extractor-args", "youtube:player_client=android_vr,tv,ios"], timeout_sec=28)
+            # 1.5 גיבוי RapidAPI (כאשר yt_dlp נחסם ב-IP של Render)
+            if RAPIDAPI_KEY and yt_id and (time.time() - started) < 9.0:
+                r_res = try_rapidapi_download(yt_id, yt_url, os.path.join(CACHE_DIR, file_id), title, max_dur)
+                if r_res:
+                    _, rap_fname, rap_title = r_res
+                    return self._send_json(200, {
+                        "ok": True,
+                        "title": rap_title,
+                        "audioUrl": f"{proto}://{host}/file/{rap_fname}",
+                        "fileName": rap_fname,
+                        "source": "rapidapi"
+                    })
+                errors.append("rapidapi: unavailable")
 
-                # אם יוטיוב חסם לגמרי, גיבוי לשירים מלאים מ-SoundCloud (רק אם הכותרת תואמת לבקשה)
-                if (not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path)) and query_text:
-                    source = "soundcloud"
-                    sc_proc = run_ytdlp(f"scsearch1:{query_text}", timeout_sec=25)
-                    if sc_proc and sc_proc.returncode == 0 and os.path.isfile(mp3_path):
-                        sc_lines = [ln.strip() for ln in (sc_proc.stdout or "").splitlines() if ln.strip()]
-                        sc_title = sc_lines[0] if sc_lines else ""
-                        q_words = [w for w in query_text.split() if len(w) >= 2]
-                        if q_words and not any(w in sc_title for w in q_words):
-                            try:
-                                os.remove(mp3_path)
-                            except Exception:
-                                pass
-                        else:
-                            dl_proc = sc_proc
+            # 2. מרוץ מקבילי מהיר: Cobalt + Piped + Invidious (עד 6 שניות בלבד!)
+            if (yt_url or yt_id) and (time.time() - started) < 9.0:
+                try:
+                    race_res = race_yt_fallbacks(yt_url, yt_id, os.path.join(CACHE_DIR, file_id), title, max_dur, timeout_sec=6.0)
+                    if race_res:
+                        _, r_fname, r_title, r_src = race_res
+                        return self._send_json(200, {
+                            "ok": True,
+                            "title": r_title,
+                            "audioUrl": f"{proto}://{host}/file/{r_fname}",
+                            "fileName": r_fname,
+                            "source": r_src
+                        })
+                    errors.append("cobalt+piped+invidious: unavailable")
+                except Exception:
+                    errors.append("cobalt+piped+invidious: timeout")
 
-                if not dl_proc or dl_proc.returncode != 0 or not os.path.isfile(mp3_path):
-                    err_msg = (dl_proc.stderr or "")[:180] if dl_proc else "no_proc"
-                    return self._send_json(500, {"ok": False, "error": "download_failed", "detail": err_msg})
+            # 3. גיבוי Audius + SoundCloud (רק אם נשאר תקציב זמן מתחת ל-12.5 שניות)
+            if query_text and (time.time() - started) < 11.0:
+                aud_res = try_audius_download(query_text, os.path.join(CACHE_DIR, file_id), max_dur)
+                if aud_res:
+                    _, aud_fname, aud_title = aud_res
+                    return self._send_json(200, {
+                        "ok": True,
+                        "title": aud_title,
+                        "audioUrl": f"{proto}://{host}/file/{aud_fname}",
+                        "fileName": aud_fname,
+                        "source": "audius"
+                    })
 
-                lines = [ln.strip() for ln in (dl_proc.stdout or "").splitlines() if ln.strip()]
-                title = lines[0] if lines else (query_text or "Track")
-                return self._send_json(200, {"ok": True, "title": title, "audioUrl": audio_url, "source": source})
-            except Exception as exc:
-                return self._send_json(500, {"ok": False, "error": str(exc)})
+            if query_text and (time.time() - started) < 12.5:
+                try:
+                    sc_title = ytdlp_search_and_download("scsearch3", query_text, out_tpl, None, max_dur)
+                    if sc_title:
+                        saved_path, saved_fname = find_cached_file(file_id)
+                        if saved_path:
+                            return self._send_json(200, {
+                                "ok": True,
+                                "title": sc_title,
+                                "audioUrl": f"{proto}://{host}/file/{saved_fname}",
+                                "fileName": saved_fname,
+                                "source": "soundcloud"
+                            })
+                    errors.append("soundcloud: no matching track")
+                except Exception as exc:
+                    errors.append(f"soundcloud: {str(exc)[:85]}")
+
+            return self._send_json(500, {
+                "ok": False,
+                "error": "download_failed",
+                "ms": int((time.time() - started) * 1000),
+                "detail": " | ".join(errors)[:450]
+            })
 
         if path.startswith("/file/"):
             fname = os.path.basename(path)
-            if not fname.endswith(".mp3"):
+            if not any(fname.endswith(ext) for ext in (".mp3", ".m4a", ".webm", ".ogg", ".opus")):
                 return self._send_json(400, {"ok": False, "error": "invalid_file"})
             fpath = os.path.join(CACHE_DIR, fname)
             if not os.path.isfile(fpath):
                 return self._send_json(404, {"ok": False, "error": "not_found"})
 
+            ctype = "audio/mp4" if fname.endswith(".m4a") else ("audio/mpeg" if fname.endswith(".mp3") else "application/octet-stream")
             size = os.path.getsize(fpath)
             self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(size))
             self.end_headers()
             with open(fpath, "rb") as f:
@@ -137,6 +639,6 @@ class MusicHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=cleanup_old_files, daemon=True).start()
+    threading.Thread(target=background_maintenance, daemon=True).start()
     print(f"Yudash Music Extractor listening on 0.0.0.0:{PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), MusicHandler).serve_forever()
