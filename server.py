@@ -486,6 +486,13 @@ class MusicHandler(BaseHTTPRequestHandler):
                                 yt_id = m_id.group(1)
                                 yt_url = f"https://www.youtube.com/watch?v={yt_id}"
                         errors.append(f"yt({clients[0] if clients else 'default'}): {err_s[:85]}")
+                        if "requested format is not available" in err_s.lower():
+                            try:
+                                info_only = yt_dlp.YoutubeDL(build_ytdlp_opts(None, clients, max_dur)).extract_info(target, download=False)
+                                fmts = [f"{x.get('format_id')}:{x.get('ext')}:{x.get('acodec')}" for x in (info_only or {}).get("formats", [])[:6]]
+                                errors[-1] += f" [fmts={','.join(fmts)}]"
+                            except Exception:
+                                pass
                         if "not a bot" in err_s.lower() and not HAS_COOKIES:
                             break
 
