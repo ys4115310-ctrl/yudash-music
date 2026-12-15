@@ -52,7 +52,7 @@ def find_cached_file(file_id):
 
 def normalize_tokens(text):
     clean = re.sub(r"[^\w\u0590-\u05FF]+", " ", (text or "").lower())
-    stop = {"של", "את", "השיר", "שיר", "שירים", "אלבום", "קליפ", "רשמי", "אודיו", "official", "audio", "video", "lyrics"}
+    stop = {"של", "את", "השיר", "שיר", "שירים", "אלבום", "קליפ", "רשמי", "אודיו", "מילים", "official", "audio", "video", "lyrics"}
     return [w for w in clean.split() if len(w) >= 2 and w not in stop]
 
 
@@ -102,11 +102,11 @@ def ytdlp_download(target, out_tpl, player_clients=None, max_dur=900):
         return (info or {}).get("title") or "Track"
 
 
-def ytdlp_search_soundcloud(query_text, out_tpl, max_dur=900):
-    search_opts = build_ytdlp_opts(None, None, max_dur)
-    search_opts["extract_flat"] = False
+def ytdlp_search_and_download(search_prefix, query_text, out_tpl, player_clients=None, max_dur=900, exclude_id=""):
+    search_opts = build_ytdlp_opts(None, player_clients, max_dur)
+    search_opts["extract_flat"] = True
     with yt_dlp.YoutubeDL(search_opts) as ydl:
-        info = ydl.extract_info(f"scsearch3:{query_text}", download=False)
+        info = ydl.extract_info(f"{search_prefix}:{query_text}", download=False)
     entries = (info or {}).get("entries") or []
     best = None
     best_score = -1
@@ -114,18 +114,60 @@ def ytdlp_search_soundcloud(query_text, out_tpl, max_dur=900):
     for ent in entries:
         if not isinstance(ent, dict):
             continue
+        ent_id = ent.get("id") or ""
+        if exclude_id and ent_id == exclude_id:
+            continue
         t = ent.get("title") or ""
         if not is_title_relevant(t, query_text):
             continue
         c_norm = " ".join(normalize_tokens(t))
         score = sum(1 for w in q_toks if w in c_norm)
-        if score > best_score and (ent.get("webpage_url") or ent.get("url")):
+        target_u = ent.get("webpage_url") or ent.get("url") or (f"https://www.youtube.com/watch?v={ent_id}" if ent_id else "")
+        if score > best_score and target_u:
             best_score = score
-            best = ent
+            best = target_u
     if not best:
         return None
-    target_url = best.get("webpage_url") or best.get("url")
-    return ytdlp_download(target_url, out_tpl, None, max_dur)
+    return ytdlp_download(best, out_tpl, player_clients, max_dur)
+
+
+def try_audius_download(query_text, out_path_base, max_dur=900):
+    if not query_text:
+        return None, None, None
+    try:
+        q_enc = urllib.parse.quote(query_text)
+        req = urllib.request.Request(
+            f"https://discoveryprovider.audius.co/v1/tracks/search?query={q_enc}&app_name=yudash",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if resp.status != 200:
+                return None, None, None
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        for tr in (data.get("data") or [])[:5]:
+            title = tr.get("title") or ""
+            artist = (tr.get("user") or {}).get("name") or ""
+            full_title = f"{artist} - {title}".strip(" -")
+            dur = int(tr.get("duration") or 0)
+            if dur > max_dur or not tr.get("id"):
+                continue
+            if not is_title_relevant(full_title, query_text):
+                continue
+            dest = f"{out_path_base}.mp3"
+            sreq = urllib.request.Request(
+                f"https://discoveryprovider.audius.co/v1/tracks/{tr['id']}/stream?app_name=yudash",
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(sreq, timeout=8) as sresp:
+                if sresp.status == 200:
+                    raw = sresp.read()
+                    if len(raw) > 12000:
+                        with open(dest, "wb") as wf:
+                            wf.write(raw)
+                        return dest, os.path.basename(dest), full_title
+    except Exception:
+        pass
+    return None, None, None
 
 
 def try_invidious_download(video_id, out_path_base, max_dur=900):
@@ -260,7 +302,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             # 1. ניסיון מהיר ביוטיוב דרך yt_dlp (IPv4 + לקוחות מרובים)
             if yt_url or query_text:
                 target = yt_url if yt_url else f"ytsearch1:{query_text}"
-                for clients in (["tv_embedded", "android_vr"], ["ios", "mweb"]):
+                for clients in (["tv_embedded", "android_vr"], ["android_sdkless", "ios"], ["mweb"]):
                     try:
                         title = ytdlp_download(target, out_tpl, clients, max_dur)
                         saved_path, saved_fname = find_cached_file(file_id)
@@ -273,7 +315,7 @@ class MusicHandler(BaseHTTPRequestHandler):
                                 "source": "youtube"
                             })
                     except Exception as exc:
-                        errors.append(f"yt({clients[0]}): {str(exc)[:110]}")
+                        errors.append(f"yt({clients[0]}): {str(exc)[:90]}")
 
             # 2. גיבוי Piped + Invidious (אם יש מזהה יוטיוב)
             if yt_id:
@@ -297,10 +339,39 @@ class MusicHandler(BaseHTTPRequestHandler):
                     })
                 errors.append("piped+invidious: unavailable")
 
-            # 3. גיבוי SoundCloud מדויק (בודק שהתוצאה תואמת לשיר המבוקש!)
+            # 3. גיבוי העלאה חלופית ביוטיוב (למשל קליפ מילים) אם הקישור המקורי נחסם
+            if yt_url and query_text:
+                try:
+                    alt_title = ytdlp_search_and_download("ytsearch3", query_text, out_tpl, ["tv_embedded", "android_vr"], max_dur, exclude_id=yt_id)
+                    if alt_title:
+                        saved_path, saved_fname = find_cached_file(file_id)
+                        if saved_path:
+                            return self._send_json(200, {
+                                "ok": True,
+                                "title": alt_title,
+                                "audioUrl": f"{proto}://{host}/file/{saved_fname}",
+                                "fileName": saved_fname,
+                                "source": "youtube_alt"
+                            })
+                except Exception as exc:
+                    errors.append(f"yt_alt: {str(exc)[:90]}")
+
+            # 4. גיבוי Audius (שירים מלאים בחינם ללא חסימות)
+            if query_text:
+                aud_path, aud_fname, aud_title = try_audius_download(query_text, os.path.join(CACHE_DIR, file_id), max_dur)
+                if aud_path:
+                    return self._send_json(200, {
+                        "ok": True,
+                        "title": aud_title,
+                        "audioUrl": f"{proto}://{host}/file/{aud_fname}",
+                        "fileName": aud_fname,
+                        "source": "audius"
+                    })
+
+            # 5. גיבוי SoundCloud מדויק (בודק שהתוצאה תואמת לשיר המבוקש!)
             if query_text:
                 try:
-                    sc_title = ytdlp_search_soundcloud(query_text, out_tpl, max_dur)
+                    sc_title = ytdlp_search_and_download("scsearch3", query_text, out_tpl, None, max_dur)
                     if sc_title:
                         saved_path, saved_fname = find_cached_file(file_id)
                         if saved_path:
@@ -313,12 +384,12 @@ class MusicHandler(BaseHTTPRequestHandler):
                             })
                     errors.append("soundcloud: no matching track")
                 except Exception as exc:
-                    errors.append(f"soundcloud: {str(exc)[:110]}")
+                    errors.append(f"soundcloud: {str(exc)[:90]}")
 
             return self._send_json(500, {
                 "ok": False,
                 "error": "download_failed",
-                "detail": " | ".join(errors)[:400]
+                "detail": " | ".join(errors)[:450]
             })
 
         if path.startswith("/file/"):
