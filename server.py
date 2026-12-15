@@ -15,7 +15,6 @@ COOKIES_PATH = "/tmp/yt_cookies.txt"
 MAX_AGE_SEC = 1800
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-# אופציונלי: אם הוגדר משתנה סביבה YOUTUBE_COOKIES ב-Render, נשמור אותו כקובץ עוגיות ל-yt-dlp
 HAS_COOKIES = False
 if os.environ.get("YOUTUBE_COOKIES", "").strip():
     try:
@@ -26,7 +25,7 @@ if os.environ.get("YOUTUBE_COOKIES", "").strip():
     except Exception:
         HAS_COOKIES = False
 
-INVIDIOUS_INSTANCES = [
+STATIC_INVIDIOUS = [
     "https://inv.nadeko.net",
     "https://yewtu.be",
     "https://invidious.nerdvpn.de",
@@ -37,7 +36,13 @@ PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
     "https://pipedapi.adminforge.de",
     "https://api.piped.private.coffee",
+    "https://pipedapi.tokhmi.xyz",
 ]
+
+_DYNAMIC_CACHE = {
+    "cobalt": {"ts": 0, "list": []},
+    "invidious": {"ts": 0, "list": []},
+}
 
 
 def extract_yt_id(url_str):
@@ -46,17 +51,24 @@ def extract_yt_id(url_str):
 
 
 def find_cached_file(file_id):
-    for ext in ("m4a", "mp3", "webm", "ogg", "opus"):
+    for ext in ("mp3", "m4a", "webm", "ogg", "opus"):
         p = os.path.join(CACHE_DIR, f"{file_id}.{ext}")
         if os.path.isfile(p) and os.path.getsize(p) > 8000:
             return p, f"{file_id}.{ext}"
     return None, None
 
 
+def normalize_hebrew_word(w):
+    w = w.replace("יי", "י").replace("וו", "ו")
+    for a, b in (("ם", "מ"), ("ן", "נ"), ("ץ", "צ"), ("ף", "פ"), ("ך", "כ")):
+        w = w.replace(a, b)
+    return w
+
+
 def normalize_tokens(text):
     clean = re.sub(r"[^\w\u0590-\u05FF]+", " ", (text or "").lower())
     stop = {"של", "את", "השיר", "שיר", "שירים", "אלבום", "קליפ", "רשמי", "אודיו", "מילים", "official", "audio", "video", "lyrics"}
-    return [w for w in clean.split() if len(w) >= 2 and w not in stop]
+    return [normalize_hebrew_word(w) for w in clean.split() if len(w) >= 2 and w not in stop]
 
 
 def is_title_relevant(candidate_title, query_text):
@@ -74,13 +86,110 @@ def is_title_relevant(candidate_title, query_text):
     return hits >= 1
 
 
+def get_cobalt_instances():
+    now = time.time()
+    if now - _DYNAMIC_CACHE["cobalt"]["ts"] < 900 and _DYNAMIC_CACHE["cobalt"]["list"]:
+        return _DYNAMIC_CACHE["cobalt"]["list"]
+    found = []
+    try:
+        req = urllib.request.Request("https://instances.cobalt.best/api/instances.json", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if resp.status == 200:
+                arr = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(arr, list):
+                    for item in arr:
+                        if not isinstance(item, dict):
+                            continue
+                        api_url = str(item.get("api") or "").strip().rstrip("/")
+                        if not api_url:
+                            continue
+                        if not api_url.startswith("http"):
+                            api_url = "https://" + api_url
+                        if item.get("online") and item.get("services", {}).get("youtube", True):
+                            if not item.get("info", {}).get("auth") and not item.get("turnstile"):
+                                found.append(api_url)
+    except Exception:
+        pass
+    if found:
+        _DYNAMIC_CACHE["cobalt"] = {"ts": now, "list": found[:8]}
+    return _DYNAMIC_CACHE["cobalt"]["list"]
+
+
+def get_invidious_instances():
+    now = time.time()
+    if now - _DYNAMIC_CACHE["invidious"]["ts"] < 900 and _DYNAMIC_CACHE["invidious"]["list"]:
+        return _DYNAMIC_CACHE["invidious"]["list"]
+    found = list(STATIC_INVIDIOUS)
+    try:
+        req = urllib.request.Request("https://api.invidious.io/instances.json?sort_by=health", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if resp.status == 200:
+                arr = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(arr, list):
+                    for entry in arr:
+                        if not isinstance(entry, list) or len(entry) < 2:
+                            continue
+                        meta = entry[1] if isinstance(entry[1], dict) else {}
+                        if meta.get("type") == "https" and meta.get("api") and meta.get("uri"):
+                            uri = str(meta["uri"]).rstrip("/")
+                            if uri not in found:
+                                found.append(uri)
+    except Exception:
+        pass
+    _DYNAMIC_CACHE["invidious"] = {"ts": now, "list": found[:10]}
+    return _DYNAMIC_CACHE["invidious"]["list"]
+
+
+def try_cobalt_download(yt_url, out_path_base, fallback_title="Track"):
+    if not yt_url:
+        return None, None, None
+    instances = get_cobalt_instances()
+    for inst in instances[:4]:
+        try:
+            payload = json.dumps({
+                "url": yt_url,
+                "downloadMode": "audio",
+                "audioFormat": "mp3",
+                "filenameStyle": "basic",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                inst,
+                data=payload,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                dl_url = data.get("url")
+                if not dl_url:
+                    continue
+                dest = f"{out_path_base}.mp3"
+                sreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(sreq, timeout=9) as sresp:
+                    if sresp.status == 200:
+                        raw = sresp.read()
+                        if len(raw) > 12000 and not raw[:1].isin((b"{", b"<")) if hasattr(raw[:1], "isin") else (len(raw) > 12000 and raw[0:1] not in (b"{", b"<")):
+                            with open(dest, "wb") as wf:
+                                wf.write(raw)
+                            return dest, os.path.basename(dest), fallback_title
+        except Exception:
+            continue
+    return None, None, None
+
+
 def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
     opts = {
         "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": 6,
+        "socket_timeout": 5,
         "retries": 1,
         "fragment_retries": 1,
         "source_address": "0.0.0.0",
@@ -91,7 +200,7 @@ def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
         opts["outtmpl"] = out_tpl
     if player_clients:
         opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
-    if os.path.isfile(COOKIES_PATH):
+    if HAS_COOKIES and os.path.isfile(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
     return opts
 
@@ -176,7 +285,7 @@ def try_audius_download(query_text, out_path_base, max_dur=900):
 def try_invidious_download(video_id, out_path_base, max_dur=900):
     if not video_id:
         return None, None, None
-    for inst in INVIDIOUS_INSTANCES:
+    for inst in get_invidious_instances()[:5]:
         try:
             req = urllib.request.Request(f"{inst}/api/v1/videos/{video_id}", headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=3) as resp:
@@ -323,7 +432,20 @@ class MusicHandler(BaseHTTPRequestHandler):
                         if "not a bot" in err_s.lower() and not HAS_COOKIES:
                             break
 
-            # 2. גיבוי Piped + Invidious (אם יש מזהה יוטיוב)
+            # 2. גיבוי Cobalt ציבורי (עוקף חסימות IP של יוטיוב בלי עוגיות!)
+            if yt_url:
+                cob_path, cob_fname, cob_title = try_cobalt_download(yt_url, os.path.join(CACHE_DIR, file_id), title)
+                if cob_path:
+                    return self._send_json(200, {
+                        "ok": True,
+                        "title": cob_title,
+                        "audioUrl": f"{proto}://{host}/file/{cob_fname}",
+                        "fileName": cob_fname,
+                        "source": "cobalt"
+                    })
+                errors.append("cobalt: unavailable")
+
+            # 3. גיבוי Piped + Invidious דינמי (אם יש מזהה יוטיוב)
             if yt_id:
                 piped_path, piped_fname, piped_title = try_piped_download(yt_id, os.path.join(CACHE_DIR, file_id), max_dur)
                 if piped_path:
@@ -345,23 +467,6 @@ class MusicHandler(BaseHTTPRequestHandler):
                     })
                 errors.append("piped+invidious: unavailable")
 
-            # 3. גיבוי העלאה חלופית ביוטיוב (למשל קליפ מילים) אם הקישור המקורי נחסם
-            if yt_url and query_text:
-                try:
-                    alt_title = ytdlp_search_and_download("ytsearch3", query_text, out_tpl, ["tv_embedded", "android_vr"], max_dur, exclude_id=yt_id)
-                    if alt_title:
-                        saved_path, saved_fname = find_cached_file(file_id)
-                        if saved_path:
-                            return self._send_json(200, {
-                                "ok": True,
-                                "title": alt_title,
-                                "audioUrl": f"{proto}://{host}/file/{saved_fname}",
-                                "fileName": saved_fname,
-                                "source": "youtube_alt"
-                            })
-                except Exception as exc:
-                    errors.append(f"yt_alt: {str(exc)[:90]}")
-
             # 4. גיבוי Audius (שירים מלאים בחינם ללא חסימות)
             if query_text:
                 aud_path, aud_fname, aud_title = try_audius_download(query_text, os.path.join(CACHE_DIR, file_id), max_dur)
@@ -377,7 +482,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             # 5. גיבוי SoundCloud מדויק (בודק שהתוצאה תואמת לשיר המבוקש!)
             if query_text:
                 try:
-                    sc_title = ytdlp_search_and_download("scsearch3", query_text, out_tpl, None, max_dur)
+                    sc_title = ytdlp_search_and_download("scsearch5", query_text, out_tpl, None, max_dur)
                     if sc_title:
                         saved_path, saved_fname = find_cached_file(file_id)
                         if saved_path:
