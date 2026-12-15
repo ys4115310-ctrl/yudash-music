@@ -17,14 +17,35 @@ MAX_AGE_SEC = 1800
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 HAS_COOKIES = False
+COOKIES_LINE_COUNT = 0
+
+def normalize_netscape_cookies(raw_text):
+    text = (raw_text or "").strip().replace("\r\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+    # אם Render שיטח ירידות שורה לרווחים, מפרידים לפני דומיינים (.youtube.com / .google.com)
+    if "\n" not in text and (".youtube.com" in text or ".google.com" in text):
+        text = re.sub(r"\s+(?=\.(?:youtube|google)\.com\b)", "\n", text)
+    lines = ["# Netscape HTTP Cookie File"]
+    valid = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split("\t") if "\t" in s else re.split(r"\s+", s, maxsplit=6)
+        if len(parts) >= 7:
+            lines.append("\t".join(parts[:7]))
+            valid += 1
+    return "\n".join(lines) + "\n", valid
+
 if os.environ.get("YOUTUBE_COOKIES", "").strip():
     try:
-        raw_ck = os.environ["YOUTUBE_COOKIES"].strip().replace("\\n", "\n")
-        with open(COOKIES_PATH, "w", encoding="utf-8") as cf:
-            cf.write(raw_ck + "\n")
-        HAS_COOKIES = os.path.isfile(COOKIES_PATH) and os.path.getsize(COOKIES_PATH) > 20
+        norm_ck, COOKIES_LINE_COUNT = normalize_netscape_cookies(os.environ["YOUTUBE_COOKIES"])
+        if COOKIES_LINE_COUNT > 0:
+            with open(COOKIES_PATH, "w", encoding="utf-8") as cf:
+                cf.write(norm_ck)
+            HAS_COOKIES = True
     except Exception:
         HAS_COOKIES = False
+        COOKIES_LINE_COUNT = 0
 
 STATIC_INVIDIOUS = [
     "https://inv.nadeko.net",
@@ -394,6 +415,7 @@ class MusicHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "service": "yudash-music-extractor",
                 "cookies": HAS_COOKIES,
+                "cookiesLines": COOKIES_LINE_COUNT,
                 "cobaltCount": len(_DYNAMIC_CACHE["cobalt"]["list"]),
                 "invidiousCount": len(_DYNAMIC_CACHE["invidious"]["list"]),
             })
@@ -433,7 +455,8 @@ class MusicHandler(BaseHTTPRequestHandler):
             # 1. ניסיון מהיר ביוטיוב דרך yt_dlp
             if yt_url or query_text:
                 target = yt_url if yt_url else f"ytsearch1:{query_text}"
-                for clients in (["tv_embedded", "android_vr"], ["android_sdkless", "ios"]):
+                client_list = (["web", "mweb"], ["tv_embedded", "android_vr"]) if HAS_COOKIES else (["tv_embedded", "android_vr"], ["android_sdkless", "ios"])
+                for clients in client_list:
                     try:
                         title = ytdlp_download(target, out_tpl, clients, max_dur)
                         saved_path, saved_fname = find_cached_file(file_id)
