@@ -282,18 +282,22 @@ def race_yt_fallbacks(yt_url, yt_id, out_path_base, fallback_title, max_dur, tim
 
 
 def build_ytdlp_opts(out_tpl=None, player_clients=None, max_dur=900):
+    is_safari = bool(player_clients and "web_safari" in player_clients)
     opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+        "format": "best[ext=mp4]/best/bestaudio*" if is_safari else "bestaudio[ext=m4a]/bestaudio/best/bestaudio*",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": 4,
+        "socket_timeout": 5,
         "retries": 1,
         "fragment_retries": 1,
         "source_address": "0.0.0.0",
         "geo_bypass": True,
+        "remote_components": ["ejs:github"],
         "match_filter": yt_dlp.utils.match_filter_func(f"duration <= {int(max_dur)}"),
     }
+    if is_safari and out_tpl:
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "128"}]
     if out_tpl:
         opts["outtmpl"] = out_tpl
     if player_clients:
