@@ -9,4 +9,4 @@ RUN pip install --no-cache-dir --upgrade --pre "yt-dlp[default,curl-cffi]" bguti
 COPY server.py .
 
 EXPOSE 8080
-CMD ["/bin/sh", "-c", "if [ -z "$RAPIDAPI_KEY" ] && [ -x /usr/local/bin/bgutil-pot ]; then /usr/local/bin/bgutil-pot server --host 127.0.0.1 --port 4416 >/tmp/bgutil.log 2>&1 & fi; python3 server.py"]
+CMD if [ -z "$RAPIDAPI_KEY" ] && [ -x /usr/local/bin/bgutil-pot ]; then /usr/local/bin/bgutil-pot server --host 127.0.0.1 --port 4416 >/tmp/bgutil.log 2>&1 & fi; python3 server.py
