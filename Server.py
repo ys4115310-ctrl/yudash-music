@@ -360,7 +360,7 @@ def try_rapidapi_download(yt_id, yt_url, out_path_base, fallback_title="Track", 
         return None
     full_yt = yt_url or f"https://www.youtube.com/watch?v={yt_id}"
     if "mp315" in RAPIDAPI_HOST:
-        api_url = f"https://{RAPIDAPI_HOST}/url?url={urllib.parse.quote(full_yt, safe='')}"
+        api_url = f"https://{RAPIDAPI_HOST}/?url={urllib.parse.quote(full_yt, safe='')}"
     else:
         api_url = f"https://{RAPIDAPI_HOST}/dl?id={urllib.parse.quote(yt_id)}"
     for attempt in range(2):
