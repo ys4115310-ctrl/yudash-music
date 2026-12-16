@@ -1,4 +1,5 @@
 import concurrent.futures
+import gc
 import hashlib
 import json
 import os
@@ -16,7 +17,8 @@ RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = os.environ.get("RAPIDAPI_HOST", "youtube-mp36.p.rapidapi.com").strip()
 CACHE_DIR = "/tmp/music_cache"
 COOKIES_PATH = "/tmp/yt_cookies.txt"
-MAX_AGE_SEC = 1800
+MAX_AGE_SEC = 180
+MAX_CACHE_BYTES = 40 * 1024 * 1024
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 HAS_COOKIES = False
@@ -71,6 +73,63 @@ _DYNAMIC_CACHE = {
     "cobalt": {"ts": 0, "list": []},
     "invidious": {"ts": 0, "list": list(STATIC_INVIDIOUS)},
 }
+
+
+def _stream_to_file(req_or_url, dest_path, timeout_sec=8):
+    req = req_or_url if isinstance(req_or_url, urllib.request.Request) else urllib.request.Request(req_or_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout_sec) as sresp:
+        if sresp.status != 200:
+            return False, f"http_{sresp.status}"
+        first = sresp.read(16384)
+        if not first or first[0:1] in (b"{", b"<"):
+            return False, "invalid_payload"
+        total = len(first)
+        with open(dest_path, "wb") as wf:
+            wf.write(first)
+            while True:
+                chunk = sresp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 25 * 1024 * 1024:
+                    break
+                wf.write(chunk)
+        if total < 12000:
+            try:
+                os.remove(dest_path)
+            except Exception:
+                pass
+            return False, f"too_small({total})"
+        return True, ""
+
+
+def _trim_cache_dir():
+    try:
+        now = time.time()
+        entries = []
+        total_sz = 0
+        for name in os.listdir(CACHE_DIR):
+            p = os.path.join(CACHE_DIR, name)
+            if not os.path.isfile(p):
+                continue
+            st = os.stat(p)
+            if (now - st.st_mtime) > MAX_AGE_SEC:
+                os.remove(p)
+            else:
+                entries.append((st.st_mtime, st.st_size, p))
+                total_sz += st.st_size
+        if total_sz > MAX_CACHE_BYTES:
+            entries.sort(key=lambda x: x[0])
+            for _, sz, p in entries:
+                if total_sz <= MAX_CACHE_BYTES:
+                    break
+                try:
+                    os.remove(p)
+                    total_sz -= sz
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def extract_yt_id(url_str):
@@ -263,7 +322,7 @@ def race_yt_fallbacks(yt_url, yt_id, out_path_base, fallback_title, max_dur, tim
     cobalt_list = _DYNAMIC_CACHE["cobalt"]["list"][:3]
     inv_list = _DYNAMIC_CACHE["invidious"]["list"][:3]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         if yt_url:
             for inst in cobalt_list:
                 tasks.append(pool.submit(try_single_cobalt, inst, yt_url, out_path_base, fallback_title))
@@ -355,14 +414,39 @@ def ytdlp_search_and_download(search_prefix, query_text, out_tpl, player_clients
     return ytdlp_download(best, out_tpl, player_clients, max_dur)
 
 
+def _find_first_http_url(obj):
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith("http://") or s.startswith("https://"):
+            if "youtube.com" not in s and "youtu.be" not in s:
+                return s
+    elif isinstance(obj, dict):
+        for k in ("link", "url", "dlink", "downloadUrl", "dl", "audio", "file", "mp3"):
+            if k in obj:
+                u = _find_first_http_url(obj[k])
+                if u:
+                    return u
+        for v in obj.values():
+            u = _find_first_http_url(v)
+            if u:
+                return u
+    elif isinstance(obj, list):
+        for v in obj:
+            u = _find_first_http_url(v)
+            if u:
+                return u
+    return ""
+
+
 def try_rapidapi_download(yt_id, yt_url, out_path_base, fallback_title="Track", max_dur=900):
     if not RAPIDAPI_KEY or not yt_id:
-        return None
+        return None, "missing_key_or_id"
     full_yt = yt_url or f"https://www.youtube.com/watch?v={yt_id}"
     if "mp315" in RAPIDAPI_HOST:
         api_url = f"https://{RAPIDAPI_HOST}/?url={urllib.parse.quote(full_yt, safe='')}"
     else:
         api_url = f"https://{RAPIDAPI_HOST}/dl?id={urllib.parse.quote(yt_id)}"
+    last_err = "unknown"
     for attempt in range(2):
         try:
             req = urllib.request.Request(
@@ -374,34 +458,29 @@ def try_rapidapi_download(yt_id, yt_url, out_path_base, fallback_title="Track", 
                 },
             )
             with urllib.request.urlopen(req, timeout=6) as resp:
-                if resp.status != 200:
-                    return None
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                raw_json = resp.read().decode("utf-8", errors="ignore")
+                data = json.loads(raw_json)
             status = str(data.get("status") or "").lower()
             if status == "processing" and attempt == 0:
                 time.sleep(1.2)
                 continue
-            dl_url = data.get("link") or data.get("url") or data.get("dlink") or data.get("downloadUrl") or ""
-            if not dl_url and isinstance(data.get("data"), dict):
-                dl_url = data["data"].get("link") or data["data"].get("url") or ""
+            dl_url = _find_first_http_url(data)
             if not dl_url:
-                return None
+                last_err = f"no_url_in_json({raw_json[:100]})"
+                return None, last_err
             dur = float(data.get("duration") or 0)
             if dur and dur > max_dur:
-                return None
+                return None, f"too_long({dur}s)"
             title = data.get("title") or fallback_title
             dest = f"{out_path_base}.mp3"
-            sreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(sreq, timeout=7) as sresp:
-                if sresp.status == 200:
-                    raw = sresp.read()
-                    if len(raw) > 12000 and raw[0:1] not in (b"{", b"<"):
-                        with open(dest, "wb") as wf:
-                            wf.write(raw)
-                        return dest, os.path.basename(dest), title
-        except Exception:
+            ok_dl, dl_err = _stream_to_file(dl_url, dest, timeout_sec=8)
+            if ok_dl:
+                return (dest, os.path.basename(dest), title), ""
+            last_err = f"audio_{dl_err}"
+        except Exception as exc:
+            last_err = str(exc)[:90]
             break
-    return None
+    return None, last_err
 
 
 def try_audius_download(query_text, out_path_base, max_dur=900):
@@ -449,15 +528,9 @@ def background_maintenance():
             refresh_dynamic_instances()
         except Exception:
             pass
-        try:
-            now = time.time()
-            for name in os.listdir(CACHE_DIR):
-                p = os.path.join(CACHE_DIR, name)
-                if os.path.isfile(p) and (now - os.path.getmtime(p)) > MAX_AGE_SEC:
-                    os.remove(p)
-        except Exception:
-            pass
-        time.sleep(300)
+        _trim_cache_dir()
+        gc.collect()
+        time.sleep(60)
 
 
 class MusicHandler(BaseHTTPRequestHandler):
@@ -518,15 +591,33 @@ class MusicHandler(BaseHTTPRequestHandler):
             title = query_text or "Track"
             yt_id = extract_yt_id(yt_url)
 
-            # 1. ניסיון מהיר ביוטיוב דרך yt_dlp
-            if yt_url or query_text:
+            _trim_cache_dir()
+
+            # 1. RapidAPI קודם (קל מאוד בזיכרון ומהיר — מונע קריסת זיכרון של yt-dlp/nodejs ב-Render)
+            if RAPIDAPI_KEY and yt_id:
+                r_res, r_err = try_rapidapi_download(yt_id, yt_url, os.path.join(CACHE_DIR, file_id), title, max_dur)
+                if r_res:
+                    _, rap_fname, rap_title = r_res
+                    gc.collect()
+                    return self._send_json(200, {
+                        "ok": True,
+                        "title": rap_title,
+                        "audioUrl": f"{proto}://{host}/file/{rap_fname}",
+                        "fileName": rap_fname,
+                        "source": "rapidapi"
+                    })
+                errors.append(f"rapidapi: {r_err}")
+
+            # 1.5 גיבוי yt_dlp (רק אם RapidAPI לא מוגדר או נכשל)
+            if (yt_url or query_text) and (time.time() - started) < 8.5:
                 target = yt_url if yt_url else f"ytsearch1:{query_text}"
-                client_list = (["mweb", "web_safari"], ["web"], ["tv_embedded"]) if HAS_COOKIES else (["mweb", "tv_embedded"], ["android_vr", "ios"])
+                client_list = (["mweb", "web_safari"], ["web"]) if HAS_COOKIES else (["mweb", "tv_embedded"],)
                 for clients in client_list:
                     try:
                         title = ytdlp_download(target, out_tpl, clients, max_dur)
                         saved_path, saved_fname = find_cached_file(file_id)
                         if saved_path:
+                            gc.collect()
                             return self._send_json(200, {
                                 "ok": True,
                                 "title": title,
@@ -542,22 +633,8 @@ class MusicHandler(BaseHTTPRequestHandler):
                                 yt_id = m_id.group(1)
                                 yt_url = f"https://www.youtube.com/watch?v={yt_id}"
                         errors.append(f"yt({clients[0] if clients else 'default'}): {err_s[:85]}")
-                        if "not a bot" in err_s.lower() and not HAS_COOKIES:
+                        if "not a bot" in err_s.lower():
                             break
-
-            # 1.5 גיבוי RapidAPI (כאשר yt_dlp נחסם ב-IP של Render)
-            if RAPIDAPI_KEY and yt_id and (time.time() - started) < 9.0:
-                r_res = try_rapidapi_download(yt_id, yt_url, os.path.join(CACHE_DIR, file_id), title, max_dur)
-                if r_res:
-                    _, rap_fname, rap_title = r_res
-                    return self._send_json(200, {
-                        "ok": True,
-                        "title": rap_title,
-                        "audioUrl": f"{proto}://{host}/file/{rap_fname}",
-                        "fileName": rap_fname,
-                        "source": "rapidapi"
-                    })
-                errors.append("rapidapi: unavailable")
 
             # 2. מרוץ מקבילי מהיר: Cobalt + Piped + Invidious (עד 6 שניות בלבד!)
             if (yt_url or yt_id) and (time.time() - started) < 9.0:
