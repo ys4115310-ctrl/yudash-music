@@ -19,6 +19,7 @@ APIFY_TOKENS = [t.strip() for t in os.environ.get("APIFY_TOKEN", "").split(",") 
 APIFY_ACTOR = os.environ.get("APIFY_ACTOR", "t2solutions~youtube-mp3-downloader").strip()
 _APIFY_LOCK = threading.Lock()
 _APIFY_JOBS = {}
+_APIFY_SEM = threading.Semaphore(2)
 _EXTRACT_DEDUPE_LOCK = threading.Lock()
 _EXTRACT_INFLIGHT = {}
 CACHE_DIR = "/tmp/music_cache"
@@ -543,6 +544,11 @@ def try_rapidapi_download(yt_id, yt_url, out_path_base, fallback_title="Track", 
 
 
 def _run_apify_job(file_id, yt_id, full_yt, out_path_base, fallback_title, max_dur):
+    with _APIFY_SEM:
+        return _run_apify_job_inner(file_id, yt_id, full_yt, out_path_base, fallback_title, max_dur)
+
+
+def _run_apify_job_inner(file_id, yt_id, full_yt, out_path_base, fallback_title, max_dur):
     dest = f"{out_path_base}.mp3"
     errs = []
     for idx, tok in enumerate(APIFY_TOKENS):
@@ -676,6 +682,16 @@ class MusicHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/", "/health") or parsed.path.startswith("/file/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg" if parsed.path.endswith(".mp3") else "application/json")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -700,6 +716,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             yt_url = (qs.get("url") or [""])[0].strip()
             query_text = (qs.get("q") or [""])[0].strip()
+            self._allow_apify = (qs.get("no_apify") or ["0"])[0] != "1"
             try:
                 max_dur = max(300, min(3600, int((qs.get("max_dur") or ["900"])[0])))
             except Exception:
@@ -708,7 +725,8 @@ class MusicHandler(BaseHTTPRequestHandler):
             if not yt_url and not query_text:
                 return self._send_json(400, {"ok": False, "error": "missing_url"})
 
-            cache_key = yt_url or f"q:{query_text}"
+            yt_id_pre = extract_yt_id(yt_url)
+            cache_key = f"yt:{yt_id_pre}" if yt_id_pre else (yt_url or f"q:{query_text}")
             file_id = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:12]
             out_tpl = os.path.join(CACHE_DIR, f"{file_id}.%(ext)s")
             host = self.headers.get("Host", f"localhost:{PORT}")
@@ -792,7 +810,7 @@ class MusicHandler(BaseHTTPRequestHandler):
             _trim_cache_dir()
 
             # 0. Apify אסינכרוני (עובד אמין גם על IP של Render — מחזיר 202 עד שהקובץ מוכן ב-cache)
-            if APIFY_TOKENS and yt_id:
+            if APIFY_TOKENS and yt_id and not os.environ.get('_NO_APIFY_FLAG') and getattr(self, '_allow_apify', True):
                 full_yt_apify = yt_url or f"https://www.youtube.com/watch?v={yt_id}"
                 with _APIFY_LOCK:
                     job = _APIFY_JOBS.get(file_id)
