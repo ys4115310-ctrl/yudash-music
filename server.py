@@ -775,6 +775,20 @@ class MusicHandler(BaseHTTPRequestHandler):
                     if ev:
                         ev.set()
 
+        if path == "/clear_cache":
+            removed = 0
+            try:
+                for fn in os.listdir(CACHE_DIR):
+                    p = os.path.join(CACHE_DIR, fn)
+                    if os.path.isfile(p):
+                        os.remove(p)
+                        removed += 1
+            except Exception:
+                pass
+            with _APIFY_LOCK:
+                _APIFY_JOBS.clear()
+            return self._send_json(200, {"ok": True, "removed": removed})
+
         if path.startswith("/file/"):
             fname = os.path.basename(path)
             if not any(fname.endswith(ext) for ext in (".mp3", ".m4a", ".webm", ".ogg", ".opus")):
@@ -934,3 +948,8 @@ class MusicHandler(BaseHTTPRequestHandler):
                 "ms": int((time.time() - started) * 1000),
                 "detail": " | ".join(errors)[:450]
             })
+
+if __name__ == "__main__":
+    threading.Thread(target=background_maintenance, daemon=True).start()
+    print(f"Yudash Music Extractor listening on 0.0.0.0:{PORT} | hasApify={bool(APIFY_TOKENS)}({len(APIFY_TOKENS)}) | hasRapidApi={bool(RAPIDAPI_KEY)} host={RAPIDAPI_HOST}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), MusicHandler).serve_forever()
